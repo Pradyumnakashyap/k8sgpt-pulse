@@ -1,0 +1,22 @@
+apiVersion: core.k8sgpt.ai/v1alpha1
+kind: K8sGPT
+metadata:
+  name: k8sgpt
+  namespace: k8sgpt
+spec:
+  ai:
+    enabled: true
+    model: llama3.2:1b
+    backend: localai
+    baseUrl: http://ollama.k8sgpt.svc.cluster.local:11434/v1
+  noCache: false
+  version: v0.3.41
+  filters:
+    - Pod
+    - Deployment
+    - ReplicaSet
+    - Service
+    - StatefulSet
+    - Node
+  analysis:
+    interval: 1h

@@ -1,0 +1,180 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: k8sgpt-autodoc-script
+  namespace: k8sgpt
+data:
+  refresh.py: |
+    #!/usr/bin/env python3
+    """
+    K8sGPT Auto-Refresh Script
+    Triggers a fresh analysis cycle by restarting the k8sgpt pod
+    and waits for results to populate as Result CRDs.
+    """
+    import subprocess
+    import time
+    import json
+    import sys
+    import os
+    from datetime import datetime, timezone
+
+    NAMESPACE = "k8sgpt"
+    WAIT_TIMEOUT = int(os.environ.get("WAIT_TIMEOUT", "180"))
+    POLL_INTERVAL = int(os.environ.get("POLL_INTERVAL", "15"))
+    STALE_THRESHOLD_SECONDS = 7200  # 2 hours
+
+
+    def run(cmd):
+        result = subprocess.run(cmd, capture_output=True, text=True)
+        return result.stdout.strip(), result.stderr.strip(), result.returncode
+
+
+    def delete_stale_results():
+        """Delete results older than the stale threshold."""
+        print("Checking for stale results...")
+        stdout, _, _ = run(["kubectl", "get", "results", "-n", NAMESPACE, "-o", "json"])
+        try:
+            items = json.loads(stdout).get("items", [])
+        except json.JSONDecodeError:
+            return
+        now = datetime.now(timezone.utc)
+        for item in items:
+            ts = item.get("metadata", {}).get("creationTimestamp", "")
+            try:
+                created = datetime.fromisoformat(ts.replace("Z", "+00:00"))
+                age_seconds = (now - created).total_seconds()
+                if age_seconds > STALE_THRESHOLD_SECONDS:
+                    name = item["metadata"]["name"]
+                    print(f"  Deleting stale result: {name} (age: {int(age_seconds)}s)")
+                    run(["kubectl", "delete", "result", name, "-n", NAMESPACE])
+            except Exception as e:
+                print(f"  WARNING: Could not parse timestamp: {e}")
+
+
+    def restart_k8sgpt_pod():
+        """Delete the k8sgpt pod to trigger a fresh analysis cycle."""
+        print("Restarting k8sgpt pod to trigger fresh analysis...")
+        stdout, stderr, rc = run([
+            "kubectl", "delete", "pod", "-n", NAMESPACE,
+            "-l", "app=k8sgpt", "--force", "--grace-period=0"
+        ])
+        if rc != 0:
+            print(f"  Warning: {stderr}")
+        else:
+            print(f"  {stdout}")
+
+
+    def wait_for_pod_ready():
+        """Wait for the k8sgpt pod to become ready."""
+        print("Waiting for k8sgpt pod to be ready...")
+        _, _, rc = run([
+            "kubectl", "wait", "pod", "-n", NAMESPACE,
+            "-l", "app=k8sgpt", "--for=condition=Ready",
+            f"--timeout={WAIT_TIMEOUT}s"
+        ])
+        if rc != 0:
+            print("ERROR: k8sgpt pod did not become ready in time.")
+            sys.exit(1)
+        print("  Pod is ready.")
+
+
+    def wait_for_results():
+        """Poll until results appear or timeout."""
+        print("Waiting for results to populate...")
+        deadline = time.time() + WAIT_TIMEOUT
+        while time.time() < deadline:
+            stdout, _, rc = run(["kubectl", "get", "results", "-n", NAMESPACE, "--no-headers"])
+            if rc == 0 and stdout:
+                count = len(stdout.strip().split("\n"))
+                print(f"  {count} result(s) found.")
+                return
+            print(f"  No results yet, retrying in {POLL_INTERVAL}s...")
+            time.sleep(POLL_INTERVAL)
+        print("  Timed out waiting for results (analysis may still be running).")
+
+
+    def print_summary():
+        """Print a summary of current results."""
+        stdout, _, _ = run(["kubectl", "get", "results", "-n", NAMESPACE, "-o", "json"])
+        try:
+            items = json.loads(stdout).get("items", [])
+        except json.JSONDecodeError:
+            print("No results to summarize.")
+            return
+        print(f"\n=== Analysis Complete: {len(items)} result(s) ===")
+        for item in items:
+            spec = item.get("spec", {})
+            kind = spec.get("kind", "?")
+            name = spec.get("name", "?")
+            errors = spec.get("error", [])
+            print(f"  [{kind}] {name} — {len(errors)} error(s)")
+
+
+    def main():
+        print(f"=== k8sgpt-autodoc refresh @ {datetime.now(timezone.utc).isoformat()} ===\n")
+        delete_stale_results()
+        restart_k8sgpt_pod()
+        wait_for_pod_ready()
+        print("Waiting 30s for operator to start analysis...")
+        time.sleep(30)
+        wait_for_results()
+        print_summary()
+        print("\nDone. Results available via: kubectl get results -n k8sgpt")
+
+
+    if __name__ == "__main__":
+        main()
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: k8sgpt-autodoc
+  namespace: k8sgpt
+spec:
+  schedule: "0 * * * *"  # every hour
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      template:
+        spec:
+          serviceAccountName: k8sgpt-autodoc
+          restartPolicy: OnFailure
+          initContainers:
+            - name: install-kubectl
+              image: docker.io/bitnami/kubectl:latest
+              command: ["cp", "/opt/bitnami/kubectl/bin/kubectl", "/tools/kubectl"]
+              volumeMounts:
+                - name: tools
+                  mountPath: /tools
+          containers:
+            - name: refresh
+              image: docker.io/python:3.12-slim
+              command: ["python3", "/scripts/refresh.py"]
+              env:
+                - name: WAIT_TIMEOUT
+                  value: "180"
+                - name: POLL_INTERVAL
+                  value: "15"
+                - name: PATH
+                  value: "/tools:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+              volumeMounts:
+                - name: script
+                  mountPath: /scripts
+                - name: tools
+                  mountPath: /tools
+              resources:
+                requests:
+                  cpu: 50m
+                  memory: 64Mi
+                limits:
+                  cpu: 200m
+                  memory: 128Mi
+          volumes:
+            - name: script
+              configMap:
+                name: k8sgpt-autodoc-script
+                defaultMode: 0755
+            - name: tools
+              emptyDir: {}
